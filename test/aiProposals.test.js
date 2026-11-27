@@ -193,7 +193,111 @@ test('validateDayResponse propose de reporter quand la journée est trop chargé
   assert.equal(items[0].action.due_date, LATER);
 });
 
-test('validateDayResponse refuse un report vers un jour sans place', () => {
+test('les reports automatiques complètent la charge si l’IA n’en propose pas assez', () => {
+  const tasks = [
+    task({ id: 'l1', due_date: DAY, duration: { amount: 90, unit: 'minute' }, priority: 4, priority_label: 'P1' }),
+    task({ id: 'm1', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm2', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm3', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm4', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 's1', due_date: DAY }),
+    task({ id: 's2', due_date: DAY }),
+    task({ id: 's3', due_date: DAY }),
+    task({ id: 's4', due_date: DAY }),
+    task({ id: 's5', due_date: DAY }),
+  ];
+  const snapshot = snapshotWith(tasks);
+  const digest = buildDayDigest(snapshot, DAY, SICK);
+  const result = validateDayResponse({ defer: [] }, snapshot, DAY, digest, null);
+
+  const moves = result.items.filter((item) => item.move);
+  assert.ok(result.autoDefers > 0);
+  assert.ok(moves.length >= digest.defer_needed);
+
+  const load = { ...digest.day_load };
+  for (const move of moves) load[move.size] -= 1;
+  assert.ok(load.L <= digest.allowed.L);
+  assert.ok(load.M <= digest.allowed.M);
+  assert.ok(load.S <= digest.allowed.S);
+});
+
+test('les reports automatiques complètent aussi une réponse IA partielle', () => {
+  const tasks = [
+    task({ id: 'l1', due_date: DAY, duration: { amount: 90, unit: 'minute' }, priority: 4, priority_label: 'P1' }),
+    task({ id: 'm1', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm2', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm3', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 'm4', due_date: DAY, duration: { amount: 30, unit: 'minute' } }),
+    task({ id: 's1', due_date: DAY }),
+    task({ id: 's2', due_date: DAY }),
+    task({ id: 's3', due_date: DAY }),
+    task({ id: 's4', due_date: DAY }),
+    task({ id: 's5', due_date: DAY }),
+  ];
+  const snapshot = snapshotWith(tasks);
+  const digest = buildDayDigest(snapshot, DAY, SICK);
+  const result = validateDayResponse(
+    {
+      defer: [
+        { task_id: 's5', due_date: LATER, reason: 'moins urgent' },
+        { task_id: 's4', due_date: LATER, reason: 'moins urgent' },
+      ],
+    },
+    snapshot,
+    DAY,
+    digest,
+    null
+  );
+
+  const moves = result.items.filter((item) => item.move);
+  assert.ok(moves.length > 2);
+  const load = { ...digest.day_load };
+  for (const move of moves) load[move.size] -= 1;
+  assert.ok(load.L <= digest.allowed.L);
+  assert.ok(load.M <= digest.allowed.M);
+  assert.ok(load.S <= digest.allowed.S);
+});
+
+test('les reports automatiques épargnent les tâches à garder aujourd’hui', () => {
+  const tasks = [
+    task({ id: 'a', due_date: DAY, priority: 1, priority_label: 'P4' }),
+    task({ id: 'b', due_date: DAY, priority: 1, priority_label: 'P4' }),
+    task({ id: 'c', due_date: DAY, priority: 4, priority_label: 'P1' }),
+  ];
+  const snapshot = snapshotWith(tasks);
+  const digest = buildDayDigest(snapshot, DAY, SICK);
+  const profile = {
+    keepToday: ['a', 'b'],
+    never: [],
+    postpone: [],
+    sizes: [],
+    noSplit: [],
+    noRename: [],
+  };
+  const result = validateDayResponse({ defer: [] }, snapshot, DAY, digest, profile);
+  const movedIds = result.items.filter((item) => item.move).map((item) => item.target.id);
+  assert.equal(movedIds.includes('a'), false);
+  assert.equal(movedIds.includes('b'), false);
+});
+
+test('les reports automatiques choisissent les priorités les plus basses', () => {
+  const low = [
+    task({ id: 'p4a', due_date: DAY, priority: 1, priority_label: 'P4' }),
+    task({ id: 'p4b', due_date: DAY, priority: 1, priority_label: 'P4' }),
+    task({ id: 'p4c', due_date: DAY, priority: 1, priority_label: 'P4' }),
+  ];
+  const high = [
+    task({ id: 'p1a', due_date: DAY, priority: 4, priority_label: 'P1' }),
+    task({ id: 'p1b', due_date: DAY, priority: 4, priority_label: 'P1' }),
+  ];
+  const snapshot = snapshotWith([...low, ...high]);
+  const digest = buildDayDigest(snapshot, DAY, SICK);
+  const result = validateDayResponse({ defer: [] }, snapshot, DAY, digest, null);
+  const movedIds = result.items.filter((item) => item.move).map((item) => item.target.id);
+  assert.deepEqual([...movedIds].sort(), ['p4a', 'p4b', 'p4c']);
+});
+
+test('un report vers un jour sans place est remplacé par un autre jour', () => {
   const busy = task({ id: 'busy', due_date: DAY, duration: { amount: 90, unit: 'minute' } });
   const filler = task({ id: 'f', due_date: LATER, duration: { amount: 90, unit: 'minute' } });
   const snapshot = snapshotWith([busy, filler]);
@@ -205,7 +309,10 @@ test('validateDayResponse refuse un report vers un jour sans place', () => {
     DAY,
     digest
   );
-  assert.equal(items.length, 0);
+  assert.equal(items.length, 1);
+  assert.equal(items[0].move, true);
+  assert.notEqual(items[0].action.due_date, LATER);
+  assert.match(items[0].type_label, /auto/i);
 });
 
 test('validateDayResponse accepte une scission proposée par l’IA', () => {

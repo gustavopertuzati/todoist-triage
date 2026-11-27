@@ -6,7 +6,7 @@ Todoist surchargé et aide à y voir clair.
 **En ligne :** <https://todoist-triage.orkestr.run> (instance configurée sur
 `Europe/Zurich`). Code : <https://github.com/gustavopertuzati/todoist-triage>.
 
-> **Itérations 1 à 51.** L'app affiche un résumé, explore les projets, **diagnostique chaque
+> **Itérations 1 à 52.** L'app affiche un résumé, explore les projets, **diagnostique chaque
 > projet**, et te laisse **planifier jour par jour** : tu choisis un jour, réponds à un
 > **check-in de 5 questions** (énergie, forme, temps, envie, humeur), et une **IA**
 > (OpenRouter, `deepseek/deepseek-v4.1-flash`) propose les tâches les plus adaptées à ton
@@ -1342,6 +1342,33 @@ sont ajoutés comme **propositions Todoist** à valider une par une.
 Implémentation pure et testée : `src/watchlist.js` ; injection dans
 `src/exportService.js` et `src/app.js`.
 
+## Itération 52 — assez de reports pour respecter la charge
+
+Quand une journée dépasse la charge autorisée (`1-3-5`, ou une version allégée
+après un check-in « malade » / « énergie basse »), Triage ne se contente plus
+des quelques reports proposés par l’IA :
+
+1. l’IA reçoit le **nombre exact de reports nécessaires**, par taille
+   (`defer_by_size` : L/M/S), au lieu d’un plafond de 5 ;
+2. après sa réponse, un **complément automatique** ajoute les reports manquants
+   en choisissant les tâches les **moins prioritaires** (P4 → P3 → P2…),
+   puis les feuilles avant les parents ;
+3. il respecte les jours cibles qui ont encore de la place, et bascule sur un
+   **backlog à +14 jours** si aucun jour n’a de créneau ;
+4. il ne reporte jamais une tâche marquée « à garder aujourd’hui » ni une tâche
+   « ne plus proposer » ;
+5. le compteur de la journée se met à jour après chaque validation, sans
+   attendre un rechargement.
+
+Exemple : une journée « malade » avec 10 tâches continue de proposer assez de
+reports pour redescendre à la charge autorisée, au lieu de laisser 5-6 tâches
+en trop.
+
+Réglage : `AI_MAX_DEFERS` (20 par défaut) pour ce que l’IA peut proposer ;
+le complément automatique peut aller au-delà pour finir le travail.
+Implémentation : `src/aiProposals.js` (`completeDeferrals`) et
+`public/app.js` (`consumeApplied`).
+
 ## Automatisations Todoist — comment les brancher sur Triage
 
 Todoist Automations est en bêta sur les offres **Pro / Business**. Elle peut
@@ -1437,6 +1464,7 @@ npm run dev
 | `AI_MAX_TOKENS` | non | `8000` | Budget de génération (raisonnement + JSON). |
 | `AI_REASONING_MAX_TOKENS` | non | `400` | Plafond du raisonnement du modèle. |
 | `AI_MAX_PROPOSALS` | non | `5` | Nombre maximum de propositions pour un jour donné. |
+| `AI_MAX_DEFERS` | non | `20` | Nombre maximum de reports demandés à l'IA (le complément automatique peut aller plus loin). |
 | `AI_MAX_NEW_TASKS` | non | `5` | Nombre maximum de nouvelles tâches suggérées pour une journée. |
 | `LIFE_CONTEXT_FILE` | non | `LIFE_CONTEXT.md` | Fichier de contexte de vie/progression. |
 | `AI_TIMEOUT_MS` | non | `90000` | Délai maximal d'un appel au modèle. |
@@ -1596,7 +1624,7 @@ AGENTS.md              consignes de travail de l'agent
 
 ## Périmètre
 
-Itérations 1 à 51 terminées : export, lecture, diagnostic des projets, planification
+Itérations 1 à 52 terminées : export, lecture, diagnostic des projets, planification
 **jour par jour** assistée par une IA, **check-in du jour** avec **contexte multi-choix**
 et lecture des **filtres Todoist**, scission des tâches **sélective** (on ignore les
 morceaux inutiles), **nettoyage guidé** avec corbeille, confort d'usage (tout valider, PWA,
@@ -1614,6 +1642,7 @@ approfondi progressif** et **carnet de notes éditable** persistant pour OpenCod
 **bilan quotidien de la veille**, **adaptation des quantités par essais/erreurs**,
 **rythmes d’objectifs mis à jour automatiquement**, **micro-rituels cumulatifs**
 avec progression en direct, puis **suivi iTheorie par captures** avec préparation
-calculée et **veille technologique proposée**. Les itérations suivantes
+calculée, **veille technologique proposée** et **reports complémentaires automatiques**
+pour respecter la charge. Les itérations suivantes
 (planificateur de semaine, mémoire des préférences à long terme) ne sont pas implémentées
 et seront abordées après retour d'usage.

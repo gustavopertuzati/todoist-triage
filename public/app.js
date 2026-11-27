@@ -5200,6 +5200,33 @@
             (task) => task.id !== proposal.target.id
           );
         }
+        if (proposal.size && state.dayPlan && state.dayPlan.date === planDate) {
+          const size = proposal.size;
+          if (state.dayPlan.load && typeof state.dayPlan.load[size] === 'number') {
+            state.dayPlan.load[size] = Math.max(0, state.dayPlan.load[size] - 1);
+          }
+          if (
+            state.dayPlan.to_remove &&
+            typeof state.dayPlan.to_remove[size] === 'number'
+          ) {
+            state.dayPlan.to_remove[size] = Math.max(0, state.dayPlan.to_remove[size] - 1);
+          }
+          if (
+            state.dayPlan.remaining &&
+            typeof state.dayPlan.remaining[size] === 'number'
+          ) {
+            state.dayPlan.remaining[size] += 1;
+          }
+          if (
+            state.dayPlan.can_add &&
+            typeof state.dayPlan.can_add[size] === 'number'
+          ) {
+            state.dayPlan.can_add[size] += 1;
+          }
+          if (typeof state.dayPlan.total === 'number') {
+            state.dayPlan.total = Math.max(0, state.dayPlan.total - 1);
+          }
+        }
         removeTaskFromDayPlan(planDate, proposal.target.id);
         scheduleOverviewRefresh();
       } else if (

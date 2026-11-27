@@ -43,6 +43,130 @@ function total(load) {
   return load.L + load.M + load.S;
 }
 
+/** Taille d'une tâche, en tenant compte d'une correction manuelle. */
+function taskSize(task, sizeCorrections) {
+  return (
+    (sizeCorrections && sizeCorrections.get(task.id)) ||
+    estimateTaskSize(task, task.subtask_count || 0)
+  );
+}
+
+/**
+ * Choisit le premier jour qui a encore de la place pour cette taille.
+ * S'il n'y en a aucun dans l'horizon, renvoie une date de backlog à +14 jours.
+ */
+function nextFreeDate(snapshot, date, size, dayRemaining, minDate = date) {
+  const days = ((snapshot.capacity && snapshot.capacity.days) || [])
+    .filter((day) => day.date > date && day.date >= minDate)
+    .sort((a, b) => a.date.localeCompare(b.date));
+  for (const day of days) {
+    const slot = dayRemaining.get(day.date);
+    if (slot && slot[size] > 0) return day.date;
+  }
+  const backlog = addDaysIso(date, 14);
+  return backlog >= minDate ? backlog : minDate;
+}
+
+/**
+ * Après la réponse de l'IA, complète les reports tant que la journée dépasse
+ * la charge autorisée. Les tâches choisies sont les moins prioritaires
+ * (P4 → P3 → P2…), en respectant la répartition L/M/S et les jours cibles.
+ */
+function completeDeferrals({
+  snapshot,
+  date,
+  digest,
+  items,
+  seen,
+  keepToday,
+  never,
+  postpone,
+  sizeCorrections,
+  dayRemaining,
+}) {
+  const load = { ...digest.day_load };
+  for (const item of items) {
+    if (item.type !== 'set_due_date' || !item.size) continue;
+    if (item.move) load[item.size] = Math.max(0, load[item.size] - 1);
+    else if (item.action && item.action.due_date === date) load[item.size] += 1;
+  }
+
+  const candidates = snapshot.tasks
+    .filter(
+      (task) =>
+        !task.project_archived &&
+        task.due_date === date &&
+        !seen.has(task.id) &&
+        !keepToday.has(task.id) &&
+        !never.has(task.id)
+    )
+    .map((task) => ({ task, size: taskSize(task, sizeCorrections) }))
+    .sort(
+      (a, b) =>
+        (Number(a.task.priority) || 1) - (Number(b.task.priority) || 1) ||
+        (a.task.subtask_count || 0) - (b.task.subtask_count || 0) ||
+        (Number(b.task.age_days) || 0) - (Number(a.task.age_days) || 0)
+    );
+
+  const used = new Set();
+  const added = [];
+  let guard = 0;
+
+  while (guard < 40) {
+    guard += 1;
+    const excess = {
+      L: Math.max(0, load.L - digest.allowed.L),
+      M: Math.max(0, load.M - digest.allowed.M),
+      S: Math.max(0, load.S - digest.allowed.S),
+    };
+    const size = ['L', 'M', 'S'].find(
+      (key) => excess[key] > 0 && candidates.some((c) => c.size === key && !used.has(c.task.id))
+    );
+    if (!size) break;
+
+    const candidate = candidates.find((c) => c.size === size && !used.has(c.task.id));
+    if (!candidate) break;
+
+    const until = postpone.get(candidate.task.id) || date;
+    const due = nextFreeDate(snapshot, date, size, dayRemaining, until);
+    if (!due || due === date) break;
+
+    const slot = dayRemaining.get(due);
+    if (slot) {
+      if (slot[size] <= 0) break;
+      slot[size] -= 1;
+    }
+
+    used.add(candidate.task.id);
+    seen.add(candidate.task.id);
+    load[size] = Math.max(0, load[size] - 1);
+
+    added.push({
+      id: `ai:defer:auto:${candidate.task.id}:${hashId([due, 'capacity', size])}`,
+      type: 'set_due_date',
+      type_label: 'Reporter (auto)',
+      source: 'ai',
+      move: true,
+      tone: 'muted',
+      score: 70,
+      size,
+      size_label: SIZE_LABELS[size],
+      title: 'Reporter pour respecter la charge',
+      rationale:
+        `La journée reste au-dessus de la charge autorisée : ` +
+        `${candidate.task.priority_label || 'priorité basse'} et moins urgente que les autres.`,
+      ai_group: null,
+      target: targetFromTask(candidate.task),
+      action: { due_date: due },
+      editable: ['due_date'],
+      preview: `Reporter au ${due}`,
+      format: 'date',
+    });
+  }
+
+  return added;
+}
+
 /** Plafonne le nombre total de tâches (bilan de la veille : « trop de choses »). */
 function capAllowed(load, maxTotal) {
   const result = { ...load };
@@ -213,7 +337,7 @@ function buildDayDigest(snapshot, date, checkin, profile, instruction = '', revi
     .filter((day) => day.date !== date)
     .map((day) => ({ date: day.date, weekday: day.weekday, remaining: day.remaining }));
 
-  const selectedDayTasks = info.planned.slice(0, 20).map((task) => ({
+  const selectedDayTasks = info.planned.slice(0, 30).map((task) => ({
     id: task.id,
     title: String(task.title).slice(0, 80),
     size: task.size,
@@ -239,7 +363,9 @@ function buildDayDigest(snapshot, date, checkin, profile, instruction = '', revi
     can_add: room,
     to_remove: excess,
     max_proposals: Math.min(config.aiMaxProposals, Math.max(0, total(room))),
-    max_defers: Math.min(config.aiMaxProposals, Math.max(0, total(excess))),
+    max_defers: Math.min(config.aiMaxDefers, Math.max(0, total(excess))),
+    defer_needed: Math.max(0, total(excess)),
+    defer_by_size: excess,
     selected_day_tasks: selectedDayTasks,
     agenda: otherDays,
     feedback: describeForPrompt(profile) || null,
@@ -373,12 +499,16 @@ function buildUserPrompt(digest) {
   const add = total(digest.can_add);
 
   if (remove > 0) {
+    const bySize = digest.defer_by_size || digest.to_remove;
     lines.push(
-      `La journée est TROP CHARGÉE : il faudrait reporter environ ${remove} tâche(s) pour`,
-      `respecter la charge autorisée. Dans cette passe, propose au maximum ${digest.max_defers}`,
-      'report(s) : choisis dans "selected_day_tasks" les tâches les moins essentielles',
-      '(petites priorités d’abord) et mets-les dans "defer" avec une nouvelle date, en',
-      'respectant la place restante des autres jours (voir "agenda").',
+      `La journée est TROP CHARGÉE : il faut reporter ${remove} tâche(s) pour respecter`,
+      `la charge autorisée (gros: ${bySize.L}, moyens: ${bySize.M}, petits: ${bySize.S}).`,
+      `Tu DOIS proposer exactement ${remove} report(s) (ou plus si tu vois d’autres tâches`,
+      `clairement moins urgentes) : choisis dans "selected_day_tasks" les tâches les moins`,
+      'essentielles en commençant par les priorités P4, puis P3, puis P2. Ne garde pas une',
+      'tâche uniquement parce qu’elle est petite : respecte aussi la répartition L/M/S.',
+      'Mets-les dans "defer" avec une nouvelle date, en respectant la place restante',
+      'des autres jours (voir "agenda").',
       ''
     );
   }
@@ -460,8 +590,8 @@ function validateDayResponse(parsed, snapshot, date, digest, profile) {
 
   const addBudget = { ...digest.can_add };
   let deferBudget = Math.min(
-    config.aiMaxProposals,
-    Math.max(0, total(digest.to_remove))
+    config.aiMaxDefers,
+    Math.max(0, Number(digest.defer_needed) || total(digest.to_remove))
   );
   const seen = new Set();
   const items = [];
@@ -533,7 +663,7 @@ function validateDayResponse(parsed, snapshot, date, digest, profile) {
     const until = postpone.get(taskId);
     if (until && due < until) continue;
 
-    const size = estimateTaskSize(task, task.subtask_count || 0);
+    const size = sizeCorrections.get(taskId) || estimateTaskSize(task, task.subtask_count || 0);
     if (slot[size] <= 0) continue;
     slot[size] -= 1;
     deferBudget -= 1;
@@ -561,6 +691,22 @@ function validateDayResponse(parsed, snapshot, date, digest, profile) {
       format: 'date',
     });
   }
+
+  // Complète automatiquement les reports si l'IA n'en a pas proposé assez.
+  const acceptedByAi = items.length;
+  const autoDefers = completeDeferrals({
+    snapshot,
+    date,
+    digest,
+    items,
+    seen,
+    keepToday,
+    never,
+    postpone,
+    sizeCorrections,
+    dayRemaining,
+  });
+  items.push(...autoDefers);
 
   // Scissions.
   const splits = [];
@@ -645,7 +791,13 @@ function validateDayResponse(parsed, snapshot, date, digest, profile) {
     (Array.isArray(parsed?.proposals) ? parsed.proposals.length : 0) +
     (Array.isArray(parsed?.defer) ? parsed.defer.length : 0);
 
-  return { items, splits, renames, dropped: Math.max(0, rawCount - items.length) };
+  return {
+    items,
+    splits,
+    renames,
+    dropped: Math.max(0, rawCount - acceptedByAi),
+    autoDefers: autoDefers.length,
+  };
 }
 
 /** Génère (ou récupère) les propositions pour une journée, avec check-in et retours. */
@@ -700,9 +852,20 @@ async function generateDayProposals(
     user: buildUserPrompt(digest),
   });
 
-  const { items, splits, renames, dropped } = validateDayResponse(data, snapshot, date, digest, profile);
+  const { items, splits, renames, dropped, autoDefers } = validateDayResponse(
+    data,
+    snapshot,
+    date,
+    digest,
+    profile
+  );
 
   let summary = typeof data?.summary === 'string' ? data.summary.trim().slice(0, 400) : null;
+  if (autoDefers > 0) {
+    summary =
+      `${summary ? `${summary} ` : ''}` +
+      `${autoDefers} report(s) ajouté(s) automatiquement pour respecter la charge.`;
+  }
   if (dropped > 0) {
     summary = `${summary ? `${summary} ` : ''}(${dropped} proposition(s) écartée(s) : charge non respectée.)`;
   }
