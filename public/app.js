@@ -5195,12 +5195,15 @@
           newDueDate !== planDate) ||
         proposal.type === 'delete_task';
       if (leavesDay) {
+        const taskInPlan = (state.dayPlan?.planned || []).some(
+          (task) => task.id === proposal.target.id
+        );
         if (state.dayPlan?.planned) {
           state.dayPlan.planned = state.dayPlan.planned.filter(
             (task) => task.id !== proposal.target.id
           );
         }
-        if (proposal.size && state.dayPlan && state.dayPlan.date === planDate) {
+        if (proposal.size && taskInPlan && state.dayPlan && state.dayPlan.date === planDate) {
           const size = proposal.size;
           if (state.dayPlan.load && typeof state.dayPlan.load[size] === 'number') {
             state.dayPlan.load[size] = Math.max(0, state.dayPlan.load[size] - 1);
